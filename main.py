@@ -1,9 +1,10 @@
 import os
+import secrets
 import sqlite3
 from typing import Literal
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
-from openai import OpenAI, APIError
+from fastapi import Depends, FastAPI, Header, HTTPException
+from openai import APIError, OpenAI
 from pydantic import BaseModel
 
 load_dotenv()
@@ -16,6 +17,12 @@ client = OpenAI(
 )
 
 DB_FILE = "tickets.db"
+
+# Security Guardrail: Require matching X-Webhook-Secret header on all routes
+def verify_secret(x_webhook_secret: str = Header(default="")):
+    expected = os.getenv("WEBHOOK_SECRET", "")
+    if not expected or not secrets.compare_digest(x_webhook_secret, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
 
 # 1. Initialize SQLite database and create the tickets table on startup
 def init_db():
@@ -42,17 +49,18 @@ class IncomingEmail(BaseModel):
     body: str
 
 class TicketExtraction(BaseModel):
-    sender_name: str
-    department: Literal["IT", "Facilities", "Logistics", "Billing"]
-    urgency: Literal["Low", "Medium", "High", "Critical"]
-    location: str
-    action_summary: str
+    sender_name: str = "Unknown"
+    department: Literal["IT", "Facilities", "Logistics", "Billing"] = "IT"
+    urgency: Literal["Low", "Medium", "High", "Critical"] = "Low"
+    location: str = "Unknown"
+    action_summary: str = "No summary provided"
 
 # 3. POST /triage: Analyze email, save to SQLite, and escalate if urgent
-@app.post("/triage")
+@app.post("/triage", dependencies=[Depends(verify_secret)])
 def triage_incoming_email(email: IncomingEmail):
     prompt = f"""
-Extract ticket details from the email below and return ONLY raw valid JSON matching this exact structure (no markdown, no backticks):
+Extract ticket details from the email below and return ONLY raw valid JSON matching this exact structure (no markdown, no backticks).
+Use "Unknown" if sender_name or location is not mentioned:
 {{
   "sender_name": "string",
   "department": "IT | Facilities | Logistics | Billing",
@@ -108,7 +116,7 @@ Email:
         raise HTTPException(status_code=500, detail=str(e))
 
 # 4. GET /tickets: Retrieve all stored tickets from the SQLite database
-@app.get("/tickets")
+@app.get("/tickets", dependencies=[Depends(verify_secret)])
 def get_all_tickets():
     with sqlite3.connect(DB_FILE) as conn:
         conn.row_factory = sqlite3.Row
