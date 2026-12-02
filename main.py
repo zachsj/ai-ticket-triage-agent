@@ -1,6 +1,8 @@
+import json
 import os
 import secrets
 import sqlite3
+import urllib.request
 from typing import Literal
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -23,6 +25,38 @@ def verify_secret(x_webhook_secret: str = Header(default="")):
     expected = os.getenv("WEBHOOK_SECRET", "")
     if not expected or not secrets.compare_digest(x_webhook_secret, expected):
         raise HTTPException(status_code=401, detail="Invalid or missing webhook secret")
+
+# Slack Notification Helper (Zero external dependencies)
+def send_slack_alert(ticket_id: int, sender_email: str, ticket: "TicketExtraction") -> bool:
+    webhook_url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        print("Warning: SLACK_WEBHOOK_URL not set in .env; skipping Slack alert.")
+        return False
+
+    emoji = "🚨" if ticket.urgency == "Critical" else "⚠️"
+    payload = {
+        "text": (
+            f"{emoji} *URGENT TICKET ALERT (`TCK-{ticket_id}`)*\n"
+            f"*Urgency:* {ticket.urgency} | *Department:* {ticket.department}\n"
+            f"*From:* {ticket.sender_name} ({sender_email})\n"
+            f"*Location:* {ticket.location}\n"
+            f"*Summary:* {ticket.action_summary}"
+        )
+    }
+
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status == 200
+    except Exception as e:
+        print(f"Failed to send Slack alert: {e}")
+        return False
 
 # 1. Initialize SQLite database and create the tickets table on startup
 def init_db():
@@ -82,7 +116,7 @@ Email:
         raw_json = raw_json.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         ticket = TicketExtraction.model_validate_json(raw_json)
 
-        escalated = ticket.urgency in ["High", "Critical"]
+        is_urgent = ticket.urgency in ["High", "Critical"]
 
         # Save the validated ticket permanently into SQLite
         with sqlite3.connect(DB_FILE) as conn:
@@ -99,15 +133,26 @@ Email:
                     ticket.urgency,
                     ticket.location,
                     ticket.action_summary,
-                    escalated,
+                    False,
                 ),
             )
             new_id = cursor.lastrowid
 
+        # Send real Slack alert if urgency is High or Critical
+        alert_sent = False
+        if is_urgent:
+            alert_sent = send_slack_alert(new_id, email.sender_email, ticket)
+            if alert_sent:
+                with sqlite3.connect(DB_FILE) as conn:
+                    conn.execute(
+                        "UPDATE tickets SET urgent_alert_sent = ? WHERE id = ?",
+                        (True, new_id),
+                    )
+
         return {
             "status": "processed",
             "ticket_id": f"TCK-{new_id}",
-            "urgent_alert_sent": escalated,
+            "urgent_alert_sent": alert_sent,
             "extracted_data": ticket
         }
     except APIError as e:
